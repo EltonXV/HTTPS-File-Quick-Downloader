@@ -1,0 +1,9 @@
+**/bin/
+**/obj/
+*.csproj.user
+*.suo
+*.user
+.vs/
+*.part
+*.part.json
+*.part.json.tmp
