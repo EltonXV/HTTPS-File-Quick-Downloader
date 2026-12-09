@@ -6,6 +6,8 @@
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>HTTPSFileQuickDownloader</AssemblyName>
+    <Version>0.1.0</Version>
   </PropertyGroup>
 
 </Project>

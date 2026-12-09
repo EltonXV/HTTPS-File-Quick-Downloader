@@ -2,19 +2,29 @@
 
 Windows 图形界面下载器，面向能够直接返回文件内容的 HTTPS 链接。支持批量导入、每次最多 4 个文件并发、显示已下载字节和平均速度、暂停后续传，以及可选的 SHA-256 校验。**百度网盘分享页不是文件直链，不能用本程序直接下载。**
 
-## 运行
+## 直接下载使用（Windows x64）
 
-需要 Windows 和 [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0)。在项目目录执行：
+1. 打开 [最新版本 Releases](https://github.com/EltonXV/HTTPS-File-Quick-Downloader/releases/latest)，下载 `HTTPS-File-Quick-Downloader-win-x64.zip`。GitHub 页面上的“Source code (zip)”只有源码，不能直接运行。
+2. 解压 ZIP，双击 `HTTPSFileQuickDownloader.exe`。该包自带运行时，无需另装 .NET。
+3. 粘贴可直接下载的 HTTPS 文件链接，选择保存目录，加入队列并开始下载。
+
+Release 同时提供 `SHA256SUMS.txt`，可用 `Get-FileHash .\HTTPS-File-Quick-Downloader-win-x64.zip -Algorithm SHA256` 核对压缩包。此程序尚未签名；请从本项目的 Releases 页面取得安装包。
+
+## 从源码运行
+
+开发者需要 Windows 和 [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)。在项目目录执行：
 
 ```powershell
 dotnet run --project src/BaiduQuickDownloader/BaiduQuickDownloader.csproj -c Release
 ```
 
-或者直接运行 `src/BaiduQuickDownloader/bin/Release/net10.0-windows/BaiduQuickDownloader.exe`。重新构建：
+重新构建：
 
 ```powershell
 dotnet build BaiduQuickDownloader.slnx -c Release
 ```
+
+普通 `dotnet build` 的输出仍依赖本机 .NET Desktop Runtime；供普通用户下载的自包含 EXE 由 `dotnet publish` 和 GitHub Release 工作流生成。
 
 ## 使用
 
