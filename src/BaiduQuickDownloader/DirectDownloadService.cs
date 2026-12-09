@@ -9,7 +9,7 @@ namespace BaiduQuickDownloader;
 
 public sealed record DirectDownloadProgress(long Completed, long? Total);
 
-public sealed class DirectDownloadService : IDisposable
+public sealed partial class DirectDownloadService : IDisposable
 {
     private readonly HttpClient _http;
     private readonly bool _allowLocalHttp;
@@ -29,8 +29,9 @@ public sealed class DirectDownloadService : IDisposable
     }
 
     public async Task DownloadAsync(Uri url, string destination, string? expectedSha256, IProgress<DirectDownloadProgress>? progress,
-        CancellationToken ct)
+        CancellationToken ct, int segments = 1)
     {
+        if (segments is < 1 or > 4) throw new ArgumentOutOfRangeException(nameof(segments));
         ValidateUrl(url);
         if (expectedSha256 is not null && (expectedSha256.Length != 64 || !expectedSha256.All(Uri.IsHexDigit)))
             throw new ArgumentException("SHA-256 应为 64 位十六进制字符。");
@@ -40,6 +41,7 @@ public sealed class DirectDownloadService : IDisposable
         Directory.CreateDirectory(directory);
         var part = destination + ".part";
         var statePath = destination + ".part.json";
+        var segmentDirectory = destination + ".parts";
         var state = await ReadStateAsync(statePath, ct);
         if (File.Exists(part) && state is null)
             throw new IOException("发现无法确认来源的 .part 文件，请先将其移走。");
@@ -61,7 +63,12 @@ public sealed class DirectDownloadService : IDisposable
                 var completePart = state?.Total is long expected && File.Exists(part) && new FileInfo(part).Length == expected;
                 var unchanged = completePart && await IsUnchangedAsync(url, state!, ct);
                 if (!unchanged)
-                    await TransferOnceAsync(url, part, statePath, progress, ct, forceRestart: completePart);
+                {
+                    var segmented = !File.Exists(part) && (segments > 1 || Directory.Exists(segmentDirectory)) &&
+                        await TryTransferSegmentedAsync(url, part, statePath, segmentDirectory, progress, ct, segments);
+                    if (!segmented)
+                        await TransferOnceAsync(url, part, statePath, progress, ct, forceRestart: completePart);
+                }
                 if (expectedSha256 is not null)
                 {
                     await using var input = new FileStream(part, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -72,11 +79,18 @@ public sealed class DirectDownloadService : IDisposable
                         await input.DisposeAsync();
                         File.Delete(part);
                         File.Delete(statePath);
+                        if (Directory.Exists(segmentDirectory)) DeleteSegmentDirectory(segmentDirectory);
                         throw new IOException("SHA-256 校验失败，已移除错误的临时文件；可重新下载。");
                     }
                 }
                 File.Move(part, destination);
                 File.Delete(statePath);
+                if (Directory.Exists(segmentDirectory))
+                {
+                    try { DeleteSegmentDirectory(segmentDirectory); }
+                    catch (IOException) { /* The completed target is valid; stale segments can be removed later. */ }
+                    catch (UnauthorizedAccessException) { /* Do not report a completed download as failed. */ }
+                }
                 return;
             }
             catch (Exception ex) when (attempt < 3 && ex is HttpRequestException or HttpIOException)
@@ -185,7 +199,7 @@ public sealed class DirectDownloadService : IDisposable
     }
 
     private async Task<HttpResponseMessage> SendWithRedirectsAsync(Uri url, long? offset,
-        RangeConditionHeaderValue? validator, CancellationToken ct, PartialState? conditional = null)
+        RangeConditionHeaderValue? validator, CancellationToken ct, PartialState? conditional = null, long? end = null)
     {
         for (var hop = 0; hop <= 5; hop++)
         {
@@ -193,8 +207,9 @@ public sealed class DirectDownloadService : IDisposable
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             if (offset is long start)
             {
-                request.Headers.Range = new RangeHeaderValue(start, null);
+                request.Headers.Range = new RangeHeaderValue(start, end);
                 request.Headers.IfRange = validator;
+                request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
             }
             if (conditional?.StrongEtag is { } etag)
                 request.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Parse(etag));

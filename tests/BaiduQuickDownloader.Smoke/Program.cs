@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using BaiduQuickDownloader;
 
@@ -25,7 +26,133 @@ await RunDirectCaseAsync("bad-hash");
 await RunDirectRedirectCaseAsync();
 await RunStaleCompletePartCaseAsync();
 await RunIdleTimeoutCaseAsync();
-Console.WriteLine("Smoke checks passed: parser, Baidu engine, direct download, resume validation, URL redaction, stale complete part, idle timeout, HTML rejection, SHA-256, redirect.");
+await RunSegmentedCaseAsync("success");
+await RunSegmentedCaseAsync("fallback");
+await RunSegmentedCaseAsync("segment-ignored");
+await RunSegmentedCaseAsync("bad-range");
+await RunSegmentedCaseAsync("bad-hash");
+await RunSegmentedCaseAsync("resume");
+await RunSegmentedCaseAsync("changed-etag");
+Console.WriteLine("Smoke checks passed: parser, Baidu engine, direct download, segmented download, resume validation, URL redaction, stale complete part, idle timeout, HTML rejection, SHA-256, redirect.");
+
+static async Task RunSegmentedCaseAsync(string mode)
+{
+    Console.WriteLine("Segmented test: " + mode);
+    const int size = 8 * 1024 * 1024;
+    var bytes = Enumerable.Range(0, size).Select(i => (byte)(i % 251)).ToArray();
+    using var portFinder = new TcpListener(IPAddress.Loopback, 0);
+    portFinder.Start();
+    var port = ((IPEndPoint)portFinder.LocalEndpoint).Port;
+    portFinder.Stop();
+    using var listener = new HttpListener();
+    listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+    listener.Start();
+    var url = new Uri($"http://127.0.0.1:{port}/segments.bin");
+    var folder = Path.Combine(Path.GetTempPath(), "segmented-smoke-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    var target = Path.Combine(folder, "segments.bin");
+    if (mode is "resume" or "changed-etag")
+    {
+        var segmentDirectory = target + ".parts";
+        Directory.CreateDirectory(segmentDirectory);
+        await File.WriteAllTextAsync(Path.Combine(segmentDirectory, "manifest.json"), JsonSerializer.Serialize(new
+        {
+            UrlHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url.AbsoluteUri))),
+            Total = (long)size, StrongEtag = "\"v1\"", Count = 2
+        }));
+        await File.WriteAllBytesAsync(Path.Combine(segmentDirectory, "0.bin"), bytes[..(size / 2)]);
+    }
+    var requestCount = mode switch
+    {
+        "fallback" or "resume" => 2,
+        "changed-etag" => 1,
+        "segment-ignored" => 4,
+        _ => 3
+    };
+    var bothSegmentsArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var segmentRequests = 0;
+    var server = Task.Run(async () =>
+    {
+        var handlers = new List<Task>();
+        for (var i = 0; i < requestCount; i++)
+        {
+            var context = await listener.GetContextAsync();
+            handlers.Add(Task.Run(async () =>
+            {
+                var requested = context.Request.Headers["Range"];
+                context.Response.Headers.Add("ETag", mode == "changed-etag" ? "\"v2\"" : "\"v1\"");
+                if (requested == "bytes=0-0")
+                {
+                    context.Response.StatusCode = mode == "fallback" ? 200 : 206;
+                    if (mode != "fallback") context.Response.Headers.Add("Content-Range", $"bytes 0-0/{size}");
+                    context.Response.ContentLength64 = mode == "fallback" ? 0 : 1;
+                    if (mode != "fallback") await context.Response.OutputStream.WriteAsync(bytes.AsMemory(0, 1));
+                }
+                else if (requested is null)
+                {
+                    Check(mode is "fallback" or "segment-ignored", "segmented fallback request");
+                    context.Response.StatusCode = 200;
+                    context.Response.ContentLength64 = size;
+                    await context.Response.OutputStream.WriteAsync(bytes);
+                }
+                else
+                {
+                    if (mode == "success" && Interlocked.Increment(ref segmentRequests) == 2)
+                        bothSegmentsArrived.TrySetResult();
+                    if (mode == "success") await bothSegmentsArrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Check(context.Request.Headers["If-Range"] == "\"v1\"", "segmented If-Range");
+                    var first = requested == $"bytes=0-{size / 2 - 1}";
+                    var second = requested == $"bytes={size / 2}-{size - 1}";
+                    Check(first || second, "segmented requested range");
+                    Check(mode != "resume" || second, "segmented completed piece reused");
+                    var from = first ? 0 : size / 2;
+                    var to = first ? size / 2 - 1 : size - 1;
+                    context.Response.StatusCode = mode == "segment-ignored" ? 200 : 206;
+                    if (mode != "segment-ignored") context.Response.Headers.Add("Content-Range", mode == "bad-range"
+                        ? $"bytes {from + 1}-{to}/{size}" : $"bytes {from}-{to}/{size}");
+                    context.Response.ContentLength64 = mode is "bad-range" or "segment-ignored" ? 0 : to - from + 1;
+                    if (mode is not ("bad-range" or "segment-ignored"))
+                        await context.Response.OutputStream.WriteAsync(bytes.AsMemory(from, to - from + 1));
+                }
+                context.Response.Close();
+            }));
+        }
+        await Task.WhenAll(handlers);
+    });
+    try
+    {
+        using var downloader = new DirectDownloadService(allowLocalHttp: true);
+        if (mode is "bad-range" or "bad-hash" or "changed-etag")
+        {
+            try
+            {
+                await downloader.DownloadAsync(url, target, mode == "bad-hash" ? new string('0', 64) : null,
+                        null, CancellationToken.None, segments: 2)
+                    .WaitAsync(TimeSpan.FromSeconds(20));
+                throw new Exception("bad segmented range accepted");
+            }
+            catch (IOException)
+            {
+                Check(!File.Exists(target), "bad segmented response not published");
+                if (mode == "changed-etag") Check(Directory.Exists(target + ".parts"), "changed identity keeps segments");
+                if (mode == "bad-hash") Check(!Directory.Exists(target + ".parts"), "bad hash removes segments");
+            }
+        }
+        else
+        {
+            await downloader.DownloadAsync(url, target, Convert.ToHexString(SHA256.HashData(bytes)), null,
+                CancellationToken.None, segments: 2).WaitAsync(TimeSpan.FromSeconds(20));
+            Check((await File.ReadAllBytesAsync(target)).SequenceEqual(bytes), "segmented bytes");
+            Check(!Directory.Exists(target + ".parts"), "segment cleanup");
+        }
+        await server.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+    finally
+    {
+        listener.Stop();
+        Directory.Delete(folder, true);
+    }
+}
 
 static async Task RunDownloadCaseAsync(bool ignoreRange, bool badRange)
 {
