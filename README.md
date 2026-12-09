@@ -1,2 +1,2 @@
-# Baidu-Netdisk-File-Quick-Downloader
-快速下载百度网盘的文件
+# HTTPS-File-Quick-Downloader
+能够快速下载https网页内容的下载器
